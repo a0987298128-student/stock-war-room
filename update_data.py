@@ -13,7 +13,6 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
 if mode not in ("daily", "weekly"):
     raise ValueError("Mode must be 'daily' or 'weekly'")
 
-# 設定單次 API 請求強制逾時為 25 秒（25000 毫秒），避免卡死
 client = genai.Client(http_options=types.HttpOptions(timeout=25000))
 
 def fetch_market_news():
@@ -43,7 +42,9 @@ print("1. 正在彙整最新台美股市場情報...", flush=True)
 latest_news_context = fetch_market_news()
 
 tw_tz = timezone(timedelta(hours=8))
-now_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
+now_dt = datetime.now(tw_tz)
+now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
+date_key = now_dt.strftime("%Y-%m-%d")
 
 prompt_file = "daily_prompt.txt" if mode == "daily" else "weekly_prompt.txt"
 with open(prompt_file, "r", encoding="utf-8") as f:
@@ -62,7 +63,6 @@ full_prompt = f"""
 {base_prompt}
 """
 
-# 優先把最穩定、不容易 503 塞車的模型放前面
 fallback_models = [
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
@@ -94,11 +94,15 @@ if not response or not response.text:
 
 new_section_data = json.loads(response.text.strip())
 
-existing_data = {"daily": None, "weekly": None}
+# 讀取既有 data.json（包含 daily, weekly 與 history 歷史存檔）
+existing_data = {"daily": None, "weekly": None, "history": []}
 if os.path.exists("data.json"):
     try:
         with open("data.json", "r", encoding="utf-8") as f:
-            existing_data = json.load(f)
+            loaded = json.load(f)
+            existing_data["daily"] = loaded.get("daily")
+            existing_data["weekly"] = loaded.get("weekly")
+            existing_data["history"] = loaded.get("history", [])
     except Exception:
         pass
 
@@ -107,7 +111,26 @@ existing_data[mode] = {
     "content": new_section_data
 }
 
+# 若本次為 daily 更新，同步萃取重點事件與分析摘要存入 history 歷史庫
+if mode == "daily":
+    summary_entry = {
+        "date": date_key,
+        "updated_at": now_str,
+        "macro_highlights": new_section_data.get("layer1_macro", {}).get("indicators", [])[:3],
+        "macro_transmission": new_section_data.get("layer1_macro", {}).get("transmission", [])[:2],
+        "chips_summary": new_section_data.get("layer2_chips", {}).get("market_view", [])[:2],
+        "stock_picks": new_section_data.get("layer2_chips", {}).get("stock_picks", [])[:3],
+        "bull_scenario": new_section_data.get("layer5_strategy", {}).get("bull_scenario", [])[:1],
+        "bear_scenario": new_section_data.get("layer5_strategy", {}).get("bear_scenario", [])[:1],
+        "full_content": new_section_data
+    }
+    # 若同一天重複測試，先移除舊的同日紀錄再寫入最新的，並保持最新日期在最上方
+    history_list = [h for h in existing_data["history"] if h.get("date") != date_key]
+    history_list.insert(0, summary_entry)
+    # 最多保留最近 60 天的歷史存檔
+    existing_data["history"] = history_list[:60]
+
 with open("data.json", "w", encoding="utf-8") as f:
     json.dump(existing_data, f, ensure_ascii=False, indent=2)
 
-print(f"[{mode.upper()}] 成功更新五層深度分析資料：{now_str}", flush=True)
+print(f"[{mode.upper()}] 成功更新資料與歷史存檔：{now_str}", flush=True)
