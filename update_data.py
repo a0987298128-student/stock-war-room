@@ -14,8 +14,14 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
 if mode not in ("daily", "weekly"):
     raise ValueError("Mode must be 'daily' or 'weekly'")
 
-# 單次請求逾時設為 30 秒
-client = genai.Client(http_options=types.HttpOptions(timeout=30000))
+client = genai.Client(
+    http_options=types.HttpOptions(
+        timeout=120000,
+        retry_options=types.HttpRetryOptions(
+            attempts=1
+        )
+    )
+)
 
 def fetch_market_news():
     queries = [
@@ -88,6 +94,28 @@ candidate_models = [
     "gemini-2.5-flash-lite",
 ]
 
+try:
+    available_models = {
+        m.name.split("/")[-1]
+        for m in client.models.list()
+        if "generateContent" in (m.supported_actions or [])
+    }
+
+    print("帳號可用模型：", sorted(available_models), flush=True)
+
+    candidate_models = [
+        model for model in candidate_models
+        if model in available_models
+    ]
+
+    print("本次候選模型：", candidate_models, flush=True)
+
+except Exception as e:
+    print(f"模型清單查詢失敗：{e}", flush=True)
+
+if not candidate_models:
+    raise RuntimeError("沒有符合設定的可用 Gemini 模型")
+
 parsed_result = None
 
 # 第一輪：啟用 response_mime_type="application/json"，每模型最多重試 2 次
@@ -107,9 +135,29 @@ for model_name in candidate_models:
                 parsed_result = parse_json_safely(resp.text)
                 print(f"✅ {model_name} 成功產出合法 JSON！", flush=True)
                 break
+                
         except Exception as e:
-            print(f"⚠️ {model_name} 第 {attempt} 次失敗（{type(e).__name__}）", flush=True)
-            time.sleep(3 * attempt)
+            print(f"⚠️ 模型：{model_name}", flush=True)
+            print(f"重試次數：{attempt}", flush=True)
+            print(f"錯誤類型：{type(e).__name__}", flush=True)
+            print(f"HTTP Code：{getattr(e, 'code', None)}", flush=True)
+            print(f"Status：{getattr(e, 'status', None)}", flush=True)
+            print(f"詳細訊息：{e}", flush=True)
+        
+            code = getattr(e, "code", None)
+        
+            # 金鑰或權限錯誤，直接停止
+            if code in (401, 403):
+                raise
+        
+            # 模型不存在或請求不適用
+            if code in (400, 404):
+                break
+        
+            # 暫時性錯誤，延遲重試
+            if attempt < 2:
+                time.sleep(10 * attempt)
+                
     if parsed_result is not None:
         break
 
@@ -134,7 +182,10 @@ if parsed_result is None:
             time.sleep(3)
 
 if parsed_result is None:
-    raise RuntimeError("目前 Google 模型伺服器整體高負載，建議稍後 3～5 分鐘再執行一次。")
+    raise RuntimeError(
+    "所有候選 Gemini 模型皆未成功生成報告，"
+    "請依照上方 HTTP 錯誤代碼檢查實際原因。"
+)
 
 existing_data = {"daily": None, "weekly": None, "history": []}
 if os.path.exists("data.json"):
