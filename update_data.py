@@ -19,7 +19,7 @@ with open(prompt_file, "r", encoding="utf-8") as f:
     prompt = f.read()
 
 response = client.models.generate_content(
-    model="gemini-2.5-flash",
+    model="gemini-3.5-flash-lite",
     contents=prompt,
     config=types.GenerateContentConfig(
         tools=[{"google_search": {}}],
