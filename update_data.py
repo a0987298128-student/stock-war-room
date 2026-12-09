@@ -12,8 +12,6 @@ from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from google import genai
-from google.genai import types
 from market_data import calendar, is_closed, previous_trade, fetch_market
 from article_access import enrich, public_news
 from bs4 import BeautifulSoup
@@ -313,6 +311,8 @@ period=previous_day 為當日前（含週末）發布；period=overnight 為報�
 
 
 def generate(prompt, mode, news, official):
+    from google import genai
+    from google.genai import types
     if not os.environ.get('GEMINI_API_KEY'):
         raise RuntimeError('GEMINI_API_KEY 尚未設定')
     client = genai.Client(vertexai=False, api_key=os.environ['GEMINI_API_KEY'], http_options=types.HttpOptions(timeout=90000, retry_options=types.HttpRetryOptions(attempts=1)))
@@ -415,18 +415,26 @@ def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'daily'
     if mode == 'verify':
         now=datetime.now(TZ)
-        try: print('TWSE calendar:', len(calendar(now.year())), 'verified rows', flush=True)
-        except Exception: print('TWSE calendar: unavailable / year mismatch',flush=True)
+        calendar_ok = False
+        try:
+            closed = calendar(now.year)
+            print('TWSE calendar:', len(closed), 'verified rows', flush=True)
+            calendar_ok = True
+        except Exception as exc:
+            print('TWSE calendar: unavailable (' + type(exc).__name__ + ')', flush=True)
         for d in fetch_market('weekly',now,(ROOT/'daily_prompt.txt').read_text(encoding='utf-8')):
-            print(d['name'],d['status'],len(d.get('rows',[])),flush=True)
+            reason = (' reason=' + d.get('reason','unknown')) if d['status'] != 'ok' else ''
+            print(d['name'], d['status'], len(d.get('rows',[])), reason, flush=True)
         print('Verification only; no Gemini generation or public data write.',flush=True)
+        if not calendar_ok:
+            raise RuntimeError('TWSE 交易日曆驗證失敗')
         return
     if mode not in REQUIRED:
         raise ValueError('Mode must be daily or weekly')
     now = datetime.now(TZ)
     started=time.monotonic()
     if mode=='daily':
-        if now.weekday()>=5 or is_closed(now.date(),calendar(now.year())):
+        if now.weekday()>=5 or is_closed(now.date(),calendar(now.year)):
             print('今日休市，不呼叫 Gemini',flush=True); return
     print('彙整白名單媒體與官方公告...', flush=True)
     print('分析資料期間：', window_metadata(mode, now), flush=True)

@@ -1,5 +1,5 @@
 """Bounded public-data adapters. Never manufacture a value or log secret URLs."""
-import os, re, json, csv, io, urllib.request, urllib.parse
+import os, re, json, csv, io, urllib.request, urllib.parse, urllib.error
 from datetime import date, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from bs4 import BeautifulSoup
@@ -127,13 +127,13 @@ def fetch_market(mode,now,prompt):
         return [{'資料日期':iso(d.get('date')),**clean(dict(zip(fields,r)))} for r in rows if str(r[0]).strip() in codes][:80]
     # Date-specific TWSE institutional data; Monday and holidays need previous trade.
     if mode=='daily':
-        closed=calendar(now.year())
+        closed=calendar(now.year)
         if now.month==1 and now.day<=10:
             closed |= calendar(now.year-1)
         prior=previous_trade(now.date(),closed)
     else:
         try:
-            prior=previous_trade(now.date()+timedelta(days=1),calendar(now.year()))
+            prior=previous_trade(now.date()+timedelta(days=1),calendar(now.year))
         except Exception:
             prior=now.date()-timedelta(days=2 if now.weekday()==6 else 1)
     add('TWSE 上市法人','https://www.twse.com.tw/rwd/zh/fund/T86?response=json&selectType=ALLBUT0999&date='+prior.strftime('%Y%m%d'),t86)
@@ -185,7 +185,11 @@ def fetch_market(mode,now,prompt):
             if not rows: raise ValueError('no matching rows')
             return {'name':name,'source_url':public,'status':'ok','rows':rows}
         except Exception as e:
-            return {'name':name,'source_url':public,'status':'unavailable','reason':type(e).__name__}
+            reason = type(e).__name__
+            # Safe diagnostics only: never print full URLs or exception messages.
+            if isinstance(e, urllib.error.HTTPError):
+                reason += f' HTTP {e.code}'
+            return {'name':name,'source_url':public,'status':'unavailable','reason':reason}
     with ThreadPoolExecutor(max_workers=5) as pool: results=list(pool.map(run,tasks))
     for i,r in enumerate(results,1): r['id']=f'D{i:02}'
     return results
