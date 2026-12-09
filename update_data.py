@@ -1,6 +1,7 @@
 import json
 import sys
 import os
+import time
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -14,7 +15,6 @@ if mode not in ("daily", "weekly"):
 
 client = genai.Client()
 
-# 1. 免費抓取 Google News RSS 最新台美股與總經即時新聞
 def fetch_market_news():
     queries = [
         "美股 道瓊 標普 費半 台積電ADR 收盤",
@@ -61,21 +61,35 @@ full_prompt = f"""
 {base_prompt}
 """
 
-# 2. 使用最新且配額最充裕的 gemini-3.8-flash，並強制輸出合法 JSON
-target_model = "gemini-3.8-flash"
-print(f"呼叫模型：{target_model} 進行五層深度分析...")
+# 備援模型清單：遇到 503 塞車時自動切換下一個高階模型
+fallback_models = [
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite"
+]
 
-response = client.models.generate_content(
-    model=target_model,
-    contents=full_prompt,
-    config=types.GenerateContentConfig(
-        response_mime_type="application/json",
-        temperature=0.2,
-    ),
-)
+response = None
+for model_name in fallback_models:
+    try:
+        print(f"嘗試呼叫模型：{model_name} 進行五層深度分析...")
+        response = client.models.generate_content(
+            model=model_name,
+            contents=full_prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.2,
+            ),
+        )
+        if response and response.text:
+            print(f"模型 {model_name} 成功產出報告！")
+            break
+    except Exception as e:
+        print(f"模型 {model_name} 暫時無法使用或塞車（{e}），5 秒後自動切換備援模型...")
+        time.sleep(5)
 
-if not response.text:
-    raise RuntimeError("模型未回傳文字內容，請檢查提示詞或安全設定。")
+if not response or not response.text:
+    raise RuntimeError("所有備援模型皆暫時無法回應，請稍後再試。")
 
 new_section_data = json.loads(response.text.strip())
 
