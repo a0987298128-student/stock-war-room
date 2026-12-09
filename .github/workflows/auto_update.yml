@@ -1,0 +1,56 @@
+name: Auto Update Stock 5-Layer Analysis
+
+on:
+  schedule:
+    # 每天早上 08:00 台灣時間 (UTC 00:00) 執行每日盤前戰報
+    - cron: '0 0 * * *'
+    # 每週日晚上 20:00 台灣時間 (UTC 週日 12:00) 執行每週深度週報
+    - cron: '0 12 * * 0'
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '選擇更新模式 (daily 或 weekly)'
+        required: true
+        default: 'daily'
+        type: choice
+        options:
+          - daily
+          - weekly
+
+permissions:
+  contents: write
+
+jobs:
+  update-report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. 檢出儲存庫程式碼
+        uses: actions/checkout@v4
+
+      - name: 2. 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 3. 安裝依賴套件
+        run: pip install -r requirements.txt
+
+      - name: 4. 判斷執行模式並呼叫 Gemini 產出五層報告
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" == "schedule" ] && [ "${{ github.event.schedule }}" == "0 12 * * 0" ]; then
+            python update_data.py weekly
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            python update_data.py ${{ github.event.inputs.mode }}
+          else
+            python update_data.py daily
+          fi
+
+      - name: 5. 自動 Commit 並 Push 更新後的 data.json
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add data.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto update 5-layer stock report" && git push)
