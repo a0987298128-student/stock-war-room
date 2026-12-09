@@ -1,6 +1,7 @@
 import json
 import sys
 import os
+import re
 import time
 import urllib.request
 import urllib.parse
@@ -13,7 +14,8 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
 if mode not in ("daily", "weekly"):
     raise ValueError("Mode must be 'daily' or 'weekly'")
 
-client = genai.Client(http_options=types.HttpOptions(timeout=25000))
+# 單次請求逾時設為 30 秒
+client = genai.Client(http_options=types.HttpOptions(timeout=30000))
 
 def fetch_market_news():
     queries = [
@@ -35,8 +37,21 @@ def fetch_market_news():
                     pub_date = item.find("pubDate").text if item.find("pubDate") is not None else ""
                     news_items.append(f"- [{pub_date}] {title}")
         except Exception as e:
-            print(f"抓取新聞略過 ({q}): {e}")
+            print(f"抓取新聞略過 ({q}): {e}", flush=True)
     return "\n".join(news_items)
+
+def parse_json_safely(raw_text: str) -> dict:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", text)
+        if match:
+            return json.loads(match.group(0))
+        raise
 
 print("1. 正在彙整最新台美股市場情報...", flush=True)
 latest_news_context = fetch_market_news()
@@ -59,42 +74,68 @@ full_prompt = f"""
 【任務指令】
 請根據上述最新市場新聞線索與你的金融專業推演，執行以下分析架構。
 若特定個股在新聞線索中無最新報價，請依據該板塊與龍頭股的連動邏輯進行專業結構化研判，切勿留空或拒絕回答。
+請務必輸出合法且完整的 JSON 物件。
 
 {base_prompt}
 """
 
-fallback_models = [
+candidate_models = [
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
     "gemini-3.7-flash",
     "gemini-3.8-flash",
+    "gemini-2.5-flash-lite",
 ]
 
-response = None
-for model_name in fallback_models:
-    try:
-        print(f"2. 嘗試呼叫模型：{model_name} ...", flush=True)
-        response = client.models.generate_content(
-            model=model_name,
-            contents=full_prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
-        )
-        if response and response.text:
-            print(f"✅ 模型 {model_name} 成功產出報告！", flush=True)
-            break
-    except Exception as e:
-        print(f"⚠️ 模型 {model_name} 逾時或塞車，2 秒後切換下一個模型... ({type(e).__name__})", flush=True)
-        time.sleep(2)
+parsed_result = None
 
-if not response or not response.text:
-    raise RuntimeError("所有備援模型皆暫時無法回應，請稍後再試。")
+# 第一輪：啟用 response_mime_type="application/json"，每模型最多重試 2 次
+for model_name in candidate_models:
+    for attempt in range(1, 3):
+        try:
+            print(f"2. [JSON模式] 呼叫 {model_name}（第 {attempt} 次）...", flush=True)
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=full_prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            if resp and resp.text:
+                parsed_result = parse_json_safely(resp.text)
+                print(f"✅ {model_name} 成功產出合法 JSON！", flush=True)
+                break
+        except Exception as e:
+            print(f"⚠️ {model_name} 第 {attempt} 次失敗（{type(e).__name__}）", flush=True)
+            time.sleep(3 * attempt)
+    if parsed_result is not None:
+        break
 
-new_section_data = json.loads(response.text.strip())
+# 第二輪備援：若嚴格 JSON 模式仍遇到伺服器忙碌，改用一般文字模式再擷取 JSON
+if parsed_result is None:
+    for model_name in ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"]:
+        try:
+            print(f"3. [一般模式備援] 呼叫 {model_name} ...", flush=True)
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=full_prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.2,
+                ),
+            )
+            if resp and resp.text:
+                parsed_result = parse_json_safely(resp.text)
+                print(f"✅ {model_name}（一般模式）成功產出並解析 JSON！", flush=True)
+                break
+        except Exception as e:
+            print(f"⚠️ {model_name} 一般模式亦失敗（{type(e).__name__}）", flush=True)
+            time.sleep(3)
 
-# 讀取既有 data.json（包含 daily, weekly 與 history 歷史存檔）
+if parsed_result is None:
+    raise RuntimeError("目前 Google 模型伺服器整體高負載，建議稍後 3～5 分鐘再執行一次。")
+
 existing_data = {"daily": None, "weekly": None, "history": []}
 if os.path.exists("data.json"):
     try:
@@ -108,26 +149,23 @@ if os.path.exists("data.json"):
 
 existing_data[mode] = {
     "last_updated": now_str,
-    "content": new_section_data
+    "content": parsed_result
 }
 
-# 若本次為 daily 更新，同步萃取重點事件與分析摘要存入 history 歷史庫
 if mode == "daily":
     summary_entry = {
         "date": date_key,
         "updated_at": now_str,
-        "macro_highlights": new_section_data.get("layer1_macro", {}).get("indicators", [])[:3],
-        "macro_transmission": new_section_data.get("layer1_macro", {}).get("transmission", [])[:2],
-        "chips_summary": new_section_data.get("layer2_chips", {}).get("market_view", [])[:2],
-        "stock_picks": new_section_data.get("layer2_chips", {}).get("stock_picks", [])[:3],
-        "bull_scenario": new_section_data.get("layer5_strategy", {}).get("bull_scenario", [])[:1],
-        "bear_scenario": new_section_data.get("layer5_strategy", {}).get("bear_scenario", [])[:1],
-        "full_content": new_section_data
+        "macro_highlights": parsed_result.get("layer1_macro", {}).get("indicators", [])[:3],
+        "macro_transmission": parsed_result.get("layer1_macro", {}).get("transmission", [])[:2],
+        "chips_summary": parsed_result.get("layer2_chips", {}).get("market_view", [])[:2],
+        "stock_picks": parsed_result.get("layer2_chips", {}).get("stock_picks", [])[:3],
+        "bull_scenario": parsed_result.get("layer5_strategy", {}).get("bull_scenario", [])[:1],
+        "bear_scenario": parsed_result.get("layer5_strategy", {}).get("bear_scenario", [])[:1],
+        "full_content": parsed_result
     }
-    # 若同一天重複測試，先移除舊的同日紀錄再寫入最新的，並保持最新日期在最上方
     history_list = [h for h in existing_data["history"] if h.get("date") != date_key]
     history_list.insert(0, summary_entry)
-    # 最多保留最近 60 天的歷史存檔
     existing_data["history"] = history_list[:60]
 
 with open("data.json", "w", encoding="utf-8") as f:
