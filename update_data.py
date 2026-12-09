@@ -13,7 +13,8 @@ mode = sys.argv[1] if len(sys.argv) > 1 else "daily"
 if mode not in ("daily", "weekly"):
     raise ValueError("Mode must be 'daily' or 'weekly'")
 
-client = genai.Client()
+# 設定單次 API 請求強制逾時為 25 秒（25000 毫秒），避免卡死
+client = genai.Client(http_options=types.HttpOptions(timeout=25000))
 
 def fetch_market_news():
     queries = [
@@ -27,10 +28,10 @@ def fetch_market_news():
         url = f"https://news.google.com/rss/search?q={urllib.parse.quote(q)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 xml_data = resp.read()
                 root = ET.fromstring(xml_data)
-                for item in root.findall(".//item")[:6]:
+                for item in root.findall(".//item")[:5]:
                     title = item.find("title").text if item.find("title") is not None else ""
                     pub_date = item.find("pubDate").text if item.find("pubDate") is not None else ""
                     news_items.append(f"- [{pub_date}] {title}")
@@ -38,7 +39,7 @@ def fetch_market_news():
             print(f"抓取新聞略過 ({q}): {e}")
     return "\n".join(news_items)
 
-print("正在透過免費新聞源彙整最新台美股市場情報...")
+print("1. 正在彙整最新台美股市場情報...", flush=True)
 latest_news_context = fetch_market_news()
 
 tw_tz = timezone(timedelta(hours=8))
@@ -61,18 +62,18 @@ full_prompt = f"""
 {base_prompt}
 """
 
-# 備援模型清單：遇到 503 塞車時自動切換下一個高階模型
+# 優先把最穩定、不容易 503 塞車的模型放前面
 fallback_models = [
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
     "gemini-3.5-flash",
-    "gemini-3.5-flash-lite"
+    "gemini-3.5-flash-lite",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
 ]
 
 response = None
 for model_name in fallback_models:
     try:
-        print(f"嘗試呼叫模型：{model_name} 進行五層深度分析...")
+        print(f"2. 嘗試呼叫模型：{model_name} ...", flush=True)
         response = client.models.generate_content(
             model=model_name,
             contents=full_prompt,
@@ -82,11 +83,11 @@ for model_name in fallback_models:
             ),
         )
         if response and response.text:
-            print(f"模型 {model_name} 成功產出報告！")
+            print(f"✅ 模型 {model_name} 成功產出報告！", flush=True)
             break
     except Exception as e:
-        print(f"模型 {model_name} 暫時無法使用或塞車（{e}），5 秒後自動切換備援模型...")
-        time.sleep(5)
+        print(f"⚠️ 模型 {model_name} 逾時或塞車，2 秒後切換下一個模型... ({type(e).__name__})", flush=True)
+        time.sleep(2)
 
 if not response or not response.text:
     raise RuntimeError("所有備援模型皆暫時無法回應，請稍後再試。")
@@ -109,4 +110,4 @@ existing_data[mode] = {
 with open("data.json", "w", encoding="utf-8") as f:
     json.dump(existing_data, f, ensure_ascii=False, indent=2)
 
-print(f"[{mode.upper()}] 成功更新五層深度分析資料：{now_str}")
+print(f"[{mode.upper()}] 成功更新五層深度分析資料：{now_str}", flush=True)
