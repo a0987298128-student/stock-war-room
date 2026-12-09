@@ -1,1 +1,2 @@
-google-genai
+google-genai>=1.56,<3
+beautifulsoup4>=4.12,<5

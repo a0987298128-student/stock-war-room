@@ -1,0 +1,10 @@
+{
+  "body_allowed_domains": [
+    "federalreserve.gov",
+    "bls.gov",
+    "bea.gov",
+    "sec.gov"
+  ],
+  "note": "Only explicitly reviewed domains are enabled for body extraction. Credibility whitelist alone is not permission. Verify site terms and robots, then add a domain here. US federal public information may contain third-party material; skip restricted material. No paywall bypass.",
+  "approved_direct_feeds": []
+}
