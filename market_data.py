@@ -24,20 +24,61 @@ def iso(v):
     except ValueError: pass
     return None
 
+# Backup of scheduled closures from the TWSE 115-year calendar (2026).
+# Source: https://www.twse.com.tw/holidaySchedule/holidaySchedule?queryYear=91&response=html
+# The indexed 115-year table was reviewed on 2026-12-10; the live endpoint
+# now returns the 116-year table. This is NOT a live emergency-closure feed.
+# Never reuse this snapshot for another year.
+CALENDAR_SNAPSHOT = {2026: frozenset(
+    '2026-01-01 2026-02-12 2026-02-13 2026-02-15 2026-02-16 '
+    '2026-02-17 2026-02-18 2026-02-19 2026-02-20 2026-02-27 '
+    '2026-02-28 2026-04-03 2026-04-04 2026-04-05 2026-04-06 '
+    '2026-05-01 2026-06-19 2026-09-25 2026-09-28 2026-10-09 '
+    '2026-10-10 2026-10-25 2026-10-26 2026-12-25'.split())}
+
+
+def parse_calendar(d, year):
+    if isinstance(d, dict):
+        if str(d.get('stat', '')).lower() != 'ok':
+            raise ValueError('calendar response not ok')
+        rows = d.get('data', [])
+    elif isinstance(d, list):
+        rows = [[field(x, 'Date', '日期'), field(x, 'Name', '名稱'),
+                 field(x, 'Description', '說明')] for x in d]
+    else:
+        raise ValueError('calendar format')
+    parsed = []
+    for row in rows:
+        if not isinstance(row, (tuple, list)) or len(row) < 3:
+            raise ValueError('calendar row format')
+        day = iso(row[0]); name = str(row[1] or '')
+        if not day or not day.startswith(str(year)+'-') or not name:
+            raise ValueError('calendar year or row mismatch')
+        parsed.append((day, name))
+    if (len(set(day for day, _ in parsed)) < 10 or
+            not any(day.startswith(f'{year}-01-') for day, _ in parsed) or
+            not any(day.startswith(f'{year}-12-') for day, _ in parsed)):
+        raise ValueError('incomplete annual calendar')
+    return {day for day, name in parsed if not any(x in name for x in
+            ('開始交易', '最後交易', '恢復交易', '開市'))}
+
+
 def calendar(year):
-    # The year parameter may be ignored by the provider. Reject a mismatched year.
-    for url in (CAL+'?queryYear='+str(year)+'&response=json',CAL+'?queryYear='+str(year-1911)+'&response=json',TW+'holidaySchedule/holidaySchedule'):
+    # Live TWSE data takes precedence; a different year is never accepted.
+    for url in (CAL+'?queryYear='+str(year)+'&response=json',
+                CAL+'?queryYear='+str(year-1911)+'&response=json',
+                TW+'holidaySchedule/holidaySchedule'):
         try:
-            d=js(url)
-            rows=d.get('data',[]) if isinstance(d,dict) else [[x.get('Date'),x.get('Name'),x.get('Description')] for x in d]
-            parsed=[(iso(r[0]),str(r[1]),str(r[2])) for r in rows if len(r)>=3]
-            parsed=[r for r in parsed if r[0] and r[0].startswith(str(year)+'-')]
-            if len(parsed)<5: continue
-            # Rows explicitly marking first/last trading days are not holidays.
-            closed={day for day,name,desc in parsed if not any(x in name for x in ('開始交易','最後交易','恢復交易','開市'))}
-            return closed
-        except Exception: continue
+            result = parse_calendar(js(url), year)
+            print(f'TWSE calendar source: LIVE {year}', flush=True)
+            return result
+        except Exception:
+            continue
+    if year in CALENDAR_SNAPSHOT:
+        print(f'TWSE calendar source: OFFICIAL SNAPSHOT {year} (scheduled closures only)', flush=True)
+        return set(CALENDAR_SNAPSHOT[year])
     raise RuntimeError('TWSE 年度休市日曆無法驗證；停止每日更新，保留舊報告')
+
 
 def is_closed(day, closed): return day.weekday()>=5 or day.isoformat() in closed
 
@@ -105,7 +146,7 @@ def fetch_market(mode,now,prompt):
         return sorted(out,key=lambda r:r['date'],reverse=True)[:n]
     add('CBC 新台幣收盤匯率','https://www.cbc.gov.tw/tw/lp-645-1-1-60.html',cbc)
     key=os.getenv('FRED_API_KEY','')
-    for series,name,unit in [('DGS10','美國10年期公債殖利率','%'),('DGS2','美國2年期公債殖利率','%'),('FEDFUNDS','有效聯邦基金利率','%'),('PCEPI','BEA PCE價格指數','指數'),('GDPC1','BEA 實質GDP','十億美元（季調年率，鏈式美元）'),('CPIAUCSL','BLS CPI','指數'),('UNRATE','BLS 失業率','%')]:
+    for series,name,unit in [('DGS10','美國10年期公債殖利率','%'),('DGS2','美國2年期公債殖利率','%'),('EFFR','有效聯邦基金利率','%'),('PCEPI','BEA PCE價格指數','指數'),('GDPC1','BEA 實質GDP','十億美元（季調年率，鏈式美元）'),('CPIAUCSL','BLS CPI','指數'),('UNRATE','BLS 失業率','%')]:
         public='https://fred.stlouisfed.org/series/'+series
         def fred(u,s=series,unit=unit):
             if not key: raise ValueError('FRED_API_KEY not set')

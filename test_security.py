@@ -2,7 +2,7 @@ import unittest, socket, urllib.error, json
 from unittest.mock import patch, Mock
 from safe_net import validate_url, resolve_public, get, safe_xml
 from article_access import public_news
-from market_data import iso, is_closed, previous_trade
+from market_data import iso, is_closed, previous_trade, calendar, parse_calendar
 from datetime import date
 
 class SecurityTests(unittest.TestCase):
@@ -30,5 +30,29 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(public_news([{'id':'N01','body_excerpt':'secret body','rss_summary':'secret summary','title':'title'}]),[{'id':'N01','title':'title'}])
     def test_calendar(self):
         self.assertEqual(iso('1151209'),'2026-12-09');self.assertTrue(is_closed(date(2026,12,25),{'2026-12-25'}));self.assertEqual(previous_trade(date(2026,12,28),{'2026-12-25'}),date(2026,12,24))
+
+    def test_calendar_wrong_year_fallback(self):
+        with patch('market_data.js',return_value={'stat':'ok','data':[['2027-01-01','休市','']]}):
+            closed=calendar(2026)
+        self.assertEqual(len(closed),24)
+        self.assertTrue(is_closed(date(2026,12,25),closed))
+        self.assertFalse(is_closed(date(2026,12,10),closed))
+        self.assertFalse(is_closed(date(2026,2,11),closed))
+        self.assertTrue(is_closed(date(2026,2,12),closed))
+        self.assertEqual(previous_trade(date(2026,2,23),closed),date(2026,2,11))
+
+    def test_calendar_unknown_year_fails_closed(self):
+        with patch('market_data.js',side_effect=OSError), self.assertRaises(RuntimeError):
+            calendar(2028)
+
+    def test_calendar_mixed_year_rejected(self):
+        with self.assertRaises(ValueError):
+            parse_calendar({'stat':'ok','data':[['2026-01-01','休市',''],['2027-01-01','休市','']]},2026)
+
+    def test_calendar_live_priority(self):
+        dates=['2026-01-01','2026-02-12','2026-02-13','2026-02-16','2026-02-17','2026-02-18','2026-02-19','2026-02-20','2026-12-25','2026-02-11']
+        rows=[[day,'農曆春節前最後交易日' if day=='2026-02-11' else '休市',''] for day in dates]
+        with patch('market_data.js',return_value={'stat':'ok','data':rows}):
+            self.assertEqual(calendar(2026),set(dates)-{'2026-02-11'})
 
 if __name__=='__main__': unittest.main()
